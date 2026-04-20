@@ -1,0 +1,108 @@
+const express = require("express");
+const axios = require("axios");
+const https = require("https");
+
+const app = express();
+app.use(express.json({ type: "*/*" }));
+
+const FEISHU_APP_ID = "cli_a933cf4ac839dbca";
+const FEISHU_APP_SECRET = "TQOvYgPiCeoZwfhQbuuqBciAgSLFMk5a";
+
+const insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
+
+app.get("/", (_req, res) => {
+  res.status(200).send("feishu bridge alive");
+});
+
+async function getTenantAccessToken() {
+  const resp = await axios.post(
+    "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+    {
+      app_id: FEISHU_APP_ID,
+      app_secret: FEISHU_APP_SECRET
+    },
+    {
+      httpsAgent: insecureHttpsAgent,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8"
+      }
+    }
+  );
+
+  if (resp.data.code !== 0) {
+    throw new Error(`Feishu token error: ${JSON.stringify(resp.data)}`);
+  }
+
+  return resp.data.tenant_access_token;
+}
+
+async function sendFeishuText(chatId, text) {
+  const tenantAccessToken = await getTenantAccessToken();
+
+  const resp = await axios.post(
+    "https://open.feishu.cn/open-apis/im/v1/messages",
+    {
+      receive_id: chatId,
+      msg_type: "text",
+      content: JSON.stringify({ text })
+    },
+    {
+      httpsAgent: insecureHttpsAgent,
+      headers: {
+        Authorization: `Bearer ${tenantAccessToken}`,
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      params: {
+        receive_id_type: "chat_id"
+      }
+    }
+  );
+
+  if (resp.data.code !== 0) {
+    throw new Error(`Feishu send error: ${JSON.stringify(resp.data)}`);
+  }
+}
+
+function extractTextFromContent(content) {
+  try {
+    const parsed = JSON.parse(content || "{}");
+    return parsed.text || "";
+  } catch {
+    return content || "";
+  }
+}
+
+function stripBotMention(text) {
+  if (!text) return "";
+  return text.replace(/@\S+/g, "").trim();
+}
+
+app.post("/webhook/feishu", async (req, res) => {
+  const body = req.body || {};
+  console.log("Feishu webhook body:", JSON.stringify(body));
+
+  if (body.type === "url_verification") {
+    return res.status(200).json({ challenge: body.challenge });
+  }
+
+  res.status(200).json({ ok: true });
+
+  try {
+    const message = body.event?.message || {};
+    if (message.message_type !== "text") return;
+
+    const chatId = message.chat_id;
+    const rawText = extractTextFromContent(message.content);
+    const userText = stripBotMention(rawText);
+
+    console.log("User text:", userText);
+
+    await sendFeishuText(chatId, `我收到你的消息了：${userText}`);
+  } catch (err) {
+    console.error("Webhook handler error:", err.response?.data || err.message || err);
+  }
+});
+
+app.listen(3001, () => {
+  console.log("Feishu bridge running on http://127.0.0.1:3001");
+});

@@ -1,0 +1,36 @@
+const express = require("express");
+const app = express();
+
+// 让 Express 正常解析飞书发来的 JSON
+app.use(express.json({ type: "*/*" }));
+
+// 健康检查
+app.get("/", (req, res) => {
+  res.status(200).send("feishu bridge alive");
+});
+
+// 飞书回调地址
+app.post("/webhook/feishu", async (req, res) => {
+  const body = req.body || {};
+  console.log("Feishu webhook body:", JSON.stringify(body));
+
+  // 飞书会先发一个 url_verification 验证地址
+  if (body.type === "url_verification") {
+    return res.status(200).json({
+      challenge: body.challenge
+    });
+  }
+
+  // 先只打印事件，不做复杂处理
+  console.log("Feishu event received.");
+
+  // 一定要返回合法 JSON
+  return res.status(200).json({
+    ok: true
+  });
+});
+
+// 启动本地服务
+app.listen(3001, () => {
+  console.log("Feishu bridge running on http://127.0.0.1:3001");
+});

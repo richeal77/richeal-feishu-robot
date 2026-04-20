@@ -1,0 +1,188 @@
+const https = require("https");
+const insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
+
+const express = require("express");
+const axios = require("axios");
+
+const app = express();
+app.use(express.json({ type: "*/*" }));
+
+// ===== 你要改这三个值 =====
+const FEISHU_APP_ID = "cli_a933cf4ac839dbca";
+const FEISHU_APP_SECRET = "TQOvYgPiCeoZwfhQbuuqBciAgSLFMk5a";
+const OPENCLAW_TOKEN = "f14bb44da19706cf397998222cf75d7150283c6ff5dab2ff";
+// =========================
+
+// OpenClaw 浏览器服务地址
+const OPENCLAW_BASE = "http://127.0.0.1:18791";
+
+// 健康检查
+app.get("/", (_req, res) => {
+  res.status(200).send("feishu bridge alive");
+});
+
+// 获取飞书 tenant_access_token
+async function getTenantAccessToken() {
+  const resp = await axios.post(
+    "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+    {
+      app_id: FEISHU_APP_ID,
+      app_secret: FEISHU_APP_SECRET
+    },
+    {
+      httpsAgent: insecureHttpsAgent,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8"
+      }
+    }
+  );
+
+  console.log("Feishu token resp:", JSON.stringify(resp.data));
+
+  if (resp.data.code !== 0) {
+    throw new Error(`Feishu token error: ${JSON.stringify(resp.data)}`);
+  }
+
+  return resp.data.tenant_access_token;
+}
+
+// 发飞书消息
+async function sendFeishuText(chatId, text) {
+  const tenantAccessToken = await getTenantAccessToken();
+
+  const resp = await axios.post(
+    "https://open.feishu.cn/open-apis/im/v1/messages",
+    {
+      receive_id: chatId,
+      msg_type: "text",
+      content: JSON.stringify({ text })
+    },
+    {
+      httpsAgent: insecureHttpsAgent,
+      headers: {
+        Authorization: `Bearer ${tenantAccessToken}`,
+        "Content-Type": "application/json; charset=utf-8"
+      },
+      params: {
+        receive_id_type: "chat_id"
+      }
+    }
+  );
+
+  console.log("Feishu send resp:", JSON.stringify(resp.data));
+
+  if (resp.data.code !== 0) {
+    throw new Error(`Feishu send error: ${JSON.stringify(resp.data)}`);
+  }
+
+  return resp.data;
+}
+
+// 提取飞书文本
+function extractTextFromContent(content) {
+  try {
+    const parsed = JSON.parse(content || "{}");
+    return parsed.text || "";
+  } catch {
+    return content || "";
+  }
+}
+
+// 去掉 @ 机器人名
+//function stripBotMention(text, mentionName) {
+//  if (!text) return "";
+//  return text.replace(new RegExp(`@?${mentionName}`, "g"), "").trim();
+//}
+function stripBotMention(text) {
+  if (!text) return "";
+  return text.replace(/@\S+/g, "").trim();
+}
+
+
+// 调 OpenClaw
+async function askOpenClaw(message) {
+  console.log("Calling OpenClaw with message:", message);
+
+  const resp = await axios.post(
+    `${OPENCLAW_BASE}/chat`,
+    { message },
+    {
+      headers: {
+        Authorization: `Bearer ${OPENCLAW_TOKEN}`,
+        "Content-Type": "application/json"
+      },
+      timeout: 120000
+    }
+  );
+
+  console.log("OpenClaw raw resp:", JSON.stringify(resp.data));
+
+  return resp.data;
+}
+
+app.post("/webhook/feishu", async (req, res) => {
+  const body = req.body || {};
+  console.log("Feishu webhook body:", JSON.stringify(body));
+
+  // 飞书 URL 验证
+  if (body.type === "url_verification") {
+    return res.status(200).json({
+      challenge: body.challenge
+    });
+  }
+
+  // 先快速返回 200
+  res.status(200).json({ ok: true });
+
+  try {
+    const event = body.event || {};
+    const message = event.message || {};
+
+    if (message.message_type !== "text") {
+      console.log("Skip non-text message");
+      return;
+    }
+
+    const chatId = message.chat_id;
+    const rawText = extractTextFromContent(message.content);
+    const mentionName = message.mentions?.[0]?.name || "";
+    //const userText = stripBotMention(rawText, mentionName);
+    const userText = stripBotMention(rawText);;
+
+    console.log("User text:", userText);
+    console.log("Chat ID:", chatId);
+    console.log("Mention name:", mentionName);
+
+    if (!userText) {
+      await sendFeishuText(chatId, "我在。请直接说你的需求。");
+      return;
+    }
+
+    let clawReplyText = `我收到你的消息了：${userText}`;
+    //let clawReplyText = "";
+
+    //try {
+    //  const clawResp = await askOpenClaw(userText);
+    //  clawReplyText =
+    //    clawResp.reply ||
+    //    clawResp.text ||
+    //    clawResp.message ||
+    //    JSON.stringify(clawResp);
+    //} catch (err) {
+    //  console.error("OpenClaw error:", err.response?.data || err.message);
+    //  clawReplyText = "我收到你的消息了，但调用本地 Agent 失败了。";
+    //}
+
+    try {
+      await sendFeishuText(chatId, clawReplyText);
+    } catch (err) {
+      console.error("Feishu send error:", err.response?.data || err.message);
+    }
+  } catch (err) {
+    console.error("Webhook handler error:", err.response?.data || err.message || err);
+  }
+});
+
+app.listen(3001, () => {
+  console.log("Feishu bridge running on http://127.0.0.1:3001");
+});
